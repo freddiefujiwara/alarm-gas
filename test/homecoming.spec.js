@@ -159,12 +159,12 @@ describe("jstParts_", () => {
 
 describe("homecomingAnnounceMs_", () => {
   const leave = jst(18, 0).getTime();
-  it("is leave + 20 minutes with no plans", () => {
-    expect(homecomingAnnounceMs_(leave, "2026-11-24", noPlan)).toBe(jst(18, 20).getTime());
+  it("is leave + 60 minutes with no plans", () => {
+    expect(homecomingAnnounceMs_(leave, "2026-11-24", noPlan)).toBe(jst(19, 0).getTime());
   });
   it("holds until daytime commitments end", () => {
-    const digest = { ...noPlan, lastWorkEventEnd: iso(jst(18, 45)) };
-    expect(homecomingAnnounceMs_(leave, "2026-11-24", digest)).toBe(jst(18, 45).getTime());
+    const digest = { ...noPlan, lastWorkEventEnd: iso(jst(19, 45)) };
+    expect(homecomingAnnounceMs_(leave, "2026-11-24", digest)).toBe(jst(19, 45).getTime());
   });
   it("shifts to night plan end + 30 minutes", () => {
     const digest = { ...noPlan, hasNightPlan: true, nightPlanEnd: iso(jst(21, 0)) };
@@ -203,14 +203,16 @@ describe("processHomecoming_ via processPresence_", () => {
     step(jst(18, 11), leftWork(jst(18, 10), 60));
     step(jst(18, 29), leftWork(jst(18, 10), 19 * 60));
     expect(types()).not.toContain("announce");
-    const res = step(jst(18, 30), leftWork(jst(18, 10), 20 * 60));
+    step(jst(19, 9), leftWork(jst(18, 10), 59 * 60));
+    expect(types()).not.toContain("announce");
+    const res = step(jst(19, 10), leftWork(jst(18, 10), 60 * 60));
     expect(res.homecoming.announced).toBe(true);
     expect(res.homecoming.dryRun).toBe(true);
     expect(fired).toEqual([]); // DRY_RUN never touches a device
     const announce = history().find((e) => e.type === "announce");
     expect(announce.dryRun).toBe(true);
     expect(announce.hasNightPlan).toBe(false);
-    step(jst(18, 35), leftWork(jst(18, 10), 25 * 60));
+    step(jst(19, 15), leftWork(jst(18, 10), 65 * 60));
     expect(history().filter((e) => e.type === "announce")).toHaveLength(1);
   });
 
@@ -218,7 +220,7 @@ describe("processHomecoming_ via processPresence_", () => {
     calendarResponse = { ...noPlan, hasNightPlan: true, nightPlanEnd: iso(jst(21, 0)) };
     step(jst(8, 56), atWork(jst(8, 55)));
     step(jst(18, 1), leftWork(jst(18, 0), 60));
-    step(jst(18, 20), leftWork(jst(18, 0), 20 * 60));
+    step(jst(19, 0), leftWork(jst(18, 0), 60 * 60));
     expect(types()).not.toContain("announce");
     step(jst(21, 29), leftWork(jst(18, 0), 3 * 60 * 60 + 29 * 60));
     expect(types()).not.toContain("announce");
@@ -230,7 +232,7 @@ describe("processHomecoming_ via processPresence_", () => {
     calendarResponse = { ...noPlan, hasNightPlan: true, nightPlanEnd: iso(jst(22, 30)) };
     step(jst(8, 56), atWork(jst(8, 55)));
     step(jst(18, 1), leftWork(jst(18, 0), 60));
-    step(jst(18, 20), leftWork(jst(18, 0), 20 * 60));
+    step(jst(19, 0), leftWork(jst(18, 0), 60 * 60));
     const digest = history().find((e) => e.type === "digest");
     expect(digest.announceMs).toBe(null);
     step(jst(21, 0), leftWork(jst(18, 0), 3 * 60 * 60));
@@ -238,18 +240,18 @@ describe("processHomecoming_ via processPresence_", () => {
   });
 
   it("holds the announcement until daytime commitments end", () => {
-    calendarResponse = { ...noPlan, lastWorkEventEnd: iso(jst(18, 30)) };
+    calendarResponse = { ...noPlan, lastWorkEventEnd: iso(jst(19, 30)) };
     step(jst(8, 56), atWork(jst(8, 55)));
     step(jst(17, 31), leftWork(jst(17, 30), 60));
-    step(jst(17, 50), leftWork(jst(17, 30), 20 * 60));
-    expect(types()).not.toContain("announce");
     step(jst(18, 30), leftWork(jst(17, 30), 60 * 60));
+    expect(types()).not.toContain("announce");
+    step(jst(19, 30), leftWork(jst(17, 30), 120 * 60));
     expect(types()).toContain("announce");
   });
 
   it("does not start a candidate without a work arrival that day", () => {
     step(jst(18, 11), leftWork(jst(18, 10), 60));
-    step(jst(18, 35), leftWork(jst(18, 10), 25 * 60));
+    step(jst(19, 10), leftWork(jst(18, 10), 60 * 60));
     expect(types()).not.toContain("candidate");
     expect(types()).toContain("leave-observed");
     expect(types()).not.toContain("announce");
@@ -259,11 +261,11 @@ describe("processHomecoming_ via processPresence_", () => {
     calendarResponse = { ok: false, error: "boom" };
     step(jst(8, 56), atWork(jst(8, 55)));
     step(jst(18, 11), leftWork(jst(18, 10), 60));
-    const waiting = step(jst(18, 30), leftWork(jst(18, 10), 20 * 60));
+    const waiting = step(jst(19, 10), leftWork(jst(18, 10), 60 * 60));
     expect(waiting.homecoming.waiting).toBe("calendar unknown");
     expect(types()).not.toContain("announce");
     calendarResponse = { ...noPlan };
-    step(jst(18, 31), leftWork(jst(18, 10), 21 * 60));
+    step(jst(19, 11), leftWork(jst(18, 10), 61 * 60));
     expect(types()).toContain("announce");
   });
 
@@ -280,7 +282,7 @@ describe("processHomecoming_ via processPresence_", () => {
     delete props.HOMECOMING_DRY_RUN;
     step(jst(8, 56), atWork(jst(8, 55)));
     step(jst(18, 11), leftWork(jst(18, 10), 60));
-    step(jst(18, 30), leftWork(jst(18, 10), 20 * 60));
+    step(jst(19, 10), leftWork(jst(18, 10), 60 * 60));
     expect(fired).toHaveLength(1);
     expect(fired[0]).toContain("192.0.2.50");
     expect(fired[0]).toContain(encodeURIComponent(HOMECOMING_MESSAGE_));
