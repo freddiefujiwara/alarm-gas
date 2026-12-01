@@ -1793,7 +1793,7 @@ export const processPresence_ = (now) => {
 //
 //   - Only a work leave at/after the evening gate (16:30 JST) on a
 //     day the person was seen arriving at work becomes a candidate.
-//   - The candidate matures 20 minutes later; if the latest event
+//   - The candidate matures 60 minutes later; if the latest event
 //     has moved on by then (back at work = it was a walk, arrived
 //     home = no need), the candidate is cancelled instead.
 //   - At maturation the calendar digest (calendar-gas) is read once:
@@ -1821,8 +1821,12 @@ export const HOMECOMING_MESSAGE_ = 'パパがもうすぐ帰ってきます';
 // this is daytime behaviour (walks, errands), never a candidate.
 export const HOMECOMING_GATE_MINUTES_ = 16 * 60 + 30;
 // A candidate matures this long after the leave: walks are back by
-// then, a real commute is still on the way.
-export const HOMECOMING_CONFIRM_SEC_ = 20 * 60;
+// then, a real commute is still on the way. The delay also sets
+// the announcement's lead time: the commute takes about 90
+// minutes, so maturing at 60 minutes announces roughly 30
+// minutes before arrival (at 20 minutes the first live
+// announcement came about an hour early; tuned on 2026-12-01).
+export const HOMECOMING_CONFIRM_SEC_ = 60 * 60;
 // After an evening plan ends, wait this long before announcing.
 export const HOMECOMING_NIGHT_BUFFER_SEC_ = 30 * 60;
 // Never announce at/after this JST time (the family is asleep).

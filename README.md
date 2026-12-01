@@ -87,7 +87,7 @@ Example:
      `/exec` URL) and `CALENDAR_API_TOKEN` to let the presence
      check also judge whether the person is heading home from
      work. A work leave at/after 16:30 JST on a day with a work
-     arrival becomes a candidate; 20 minutes later, if the person
+     arrival becomes a candidate; 60 minutes later, if the person
      is still away, the calendar digest decides the announcement
      time (daytime commitments hold it until they end, an evening
      plan shifts it to the plan's end + 30 minutes, and a time
