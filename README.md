@@ -57,10 +57,15 @@ Example:
      it as `sync_token` in the JSON body. It cannot touch one-shot
      alarms or share sessions and does not expire; set the same value
      in the client script's properties.
-   - Presence integration (optional, reads presence-gas): set
-     `PRESENCE_GAS_URL` (the presence-gas `/exec` URL) and
-     `PRESENCE_API_TOKEN` (its API token) to enable two automations
-     for `PRESENCE_PERSON` (default `freddiefujiwara`). A few minutes
+   - Presence integration (optional, pushed from presence-gas): set
+     `PRESENCE_PUSH_TOKEN` (the shared secret presence-gas sends as
+     `push_token` to the `presence_event` action after every
+     recorded write) to enable the automations for `PRESENCE_PERSON`
+     (default `freddiefujiwara`). The check works on the pushed
+     state; `PRESENCE_GAS_URL` (the presence-gas `/exec` URL) and
+     `PRESENCE_API_TOKEN` (its API token) are still used for a
+     reconciliation read at most once an hour, so a lost push heals
+     by itself. A few minutes
      after the person arrives home following an absence of at least
      30 minutes, the tatami speaker says "社用携帯を所定の位置に
      置いてください" once (speech prefix: `PRESENCE_SPEECH_PATH`,

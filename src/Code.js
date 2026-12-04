@@ -32,6 +32,12 @@
 // unset or unreachable nothing below changes the existing behaviour):
 //   PRESENCE_GAS_URL    The presence-gas web app URL (its /exec).
 //   PRESENCE_API_TOKEN  The presence-gas API token.
+//   PRESENCE_PUSH_TOKEN Shared secret for the presence_event push
+//                       action: presence-gas sends it as push_token
+//                       after every recorded write, and only pushes
+//                       carrying it are adopted. PRESENCE_GAS_URL /
+//                       PRESENCE_API_TOKEN are still used for the
+//                       hourly reconciliation read.
 //   PRESENCE_PERSON     Who to watch (default "freddiefujiwara").
 //   PRESENCE_SPEECH_PATH Speech command prefix for the tatami-room
 //                       speaker, ending with "/-s/". Falls back to
@@ -640,6 +646,13 @@ export const doPost = (e) => {
   }
   if (body.action === 'revoke_session') {
     return jsonOut_({ ok: true, ...revokeOwnerSession_(body.session_token) });
+  }
+
+  // Presence pushes from presence-gas carry their own shared token
+  // (PRESENCE_PUSH_TOKEN) instead of a session; the handler only
+  // updates the local presence state.
+  if (body.action === 'presence_event') {
+    return jsonOut_(handlePresencePush_(body));
   }
 
   // Issuing and revoking access links requires owner proof (the
@@ -1385,10 +1398,16 @@ export const classify_ = (target, now) => {
   return diff < 0 ? 'cleanup' : 'keep';
 };
 
-// --- Presence integration (presence-gas reader) ---
-// Three automations watch one person's presence in the home, read
-// from the presence-gas web app (see the header comment for its
-// script properties):
+// --- Presence integration (presence-gas push) ---
+// Three automations watch one person's presence in the home (see
+// the header comment for the script properties). presence-gas
+// pushes the person's latest state to the "presence_event" doPost
+// action after every recorded write, and the every-minute check
+// works on the pushed snapshot kept in the presence state; a
+// reconciliation read of presence-gas runs at most once an hour so
+// a lost push heals by itself. (The check used to read presence-gas
+// every minute; the push replaced that to stay far below the
+// account-wide UrlFetch daily quota.)
 //
 //   1. Welcome-home speech: a few minutes after the person arrives
 //      home following an absence of at least 30 minutes, the tatami
@@ -1402,16 +1421,17 @@ export const classify_ = (target, now) => {
 //      that leave. This also covers Saturdays and other irregular
 //      departures that the weekday 04:50 rule does not.
 //
-// Common principle: when the presence properties are unset, the read
-// fails, or the data is unusable, presence reads as "unknown" and
-// nothing fires — the existing alarm behaviour is untouched. Handled
-// events are remembered in the PRESENCE_STATE script property (the
-// latest event, the one before it, and the since values already
+// Common principle: when no usable presence state is known, the
+// check reads as "unknown" and nothing fires — the existing alarm
+// behaviour is untouched. Handled events are remembered in the
+// PRESENCE_STATE script property (the latest event, the one before
+// it, a short log of adopted events, and the since values already
 // notified / handled), so each event fires at most once even though
 // the check runs every minute. The absence length is derived from
-// the presence events list when presence-gas serves it, and falls
-// back to the events this script has tracked itself; an arrival
-// whose preceding absence cannot be established does not speak.
+// the adopted event log, then from the presence events list when
+// presence-gas serves it, and finally from the events this script
+// has tracked itself; an arrival whose preceding absence cannot be
+// established does not speak.
 
 export const PRESENCE_ARRIVE_MESSAGE_ = '社用携帯を所定の位置に置いてください';
 // Speak only once the arrival is at least this old, so the person is
@@ -1430,6 +1450,13 @@ export const PRESENCE_LEAVE_DELAY_SEC_ = 5 * 60;
 export const PRESENCE_LEAVE_MAX_AGE_SEC_ = 2 * 60 * 60;
 
 const PRESENCE_STATE_KEY_ = 'PRESENCE_STATE';
+
+// The reconciliation read of presence-gas runs at most this often;
+// pushes keep the state fresh in between, so this only has to cover
+// a lost push (or the first runs before any push was configured).
+export const PRESENCE_FALLBACK_POLL_SEC_ = 60 * 60;
+// How many adopted events the state keeps for the absence length.
+const PRESENCE_EVENT_LOG_MAX_ = 30;
 
 export const presencePerson_ = () => optionalProperty_('PRESENCE_PERSON') || 'freddiefujiwara';
 
@@ -1674,21 +1701,116 @@ export const savePresenceState_ = (state) => {
   props.setProperty(PRESENCE_STATE_KEY_, JSON.stringify(state));
 };
 
+// Adopt one presence event ({place, action, since}) as the latest:
+// the previous latest becomes state.prevEvent, and the event joins
+// the bounded log the absence length is derived from. An event
+// whose since equals the current latest changes nothing (a repeat
+// push of the same state is only a sync refresh). Used by the push
+// handler and by the reconciliation read alike.
+export const adoptPresenceEvent_ = (state, current) => {
+  if (!current || !current.since) return;
+  const event = { action: current.action, place: current.place, since: current.since };
+  if (state.lastEvent && state.lastEvent.since === event.since) return;
+  state.prevEvent = state.lastEvent || null;
+  state.lastEvent = event;
+  if (!Array.isArray(state.eventLog)) state.eventLog = [];
+  const last = state.eventLog[state.eventLog.length - 1];
+  if (!last || last.timestamp !== event.since) {
+    state.eventLog.push({ timestamp: event.since, place: event.place, action: event.action });
+    state.eventLog.sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+    );
+    while (state.eventLog.length > PRESENCE_EVENT_LOG_MAX_) state.eventLog.shift();
+  }
+};
+
+// The presence snapshot the every-minute check works on: the latest
+// pushed state, with its age computed against now. Runs the hourly
+// reconciliation read first when the state has not been refreshed
+// (by a push or a read) for PRESENCE_FALLBACK_POLL_SEC_. States
+// written before pushes existed have a lastEvent but no snapshot;
+// it is adopted as the snapshot so nothing is lost in the switch.
+// Returns null ("unknown") when no usable state is known. Mutates
+// state; the caller saves it.
+export const presenceSnapshot_ = (now, state) => {
+  if (!state.pushed && state.lastEvent && state.lastEvent.since) {
+    state.pushed = {
+      present: state.lastEvent.action === 'arrive',
+      place: state.lastEvent.place,
+      action: state.lastEvent.action,
+      since: state.lastEvent.since,
+    };
+  }
+  const nowMs = now.getTime();
+  const lastSyncMs = Math.max(state.lastPushMs || 0, state.lastPollMs || 0);
+  if (nowMs - lastSyncMs >= PRESENCE_FALLBACK_POLL_SEC_ * 1000) {
+    state.lastPollMs = nowMs;
+    const fetched = fetchPresence_();
+    if (fetched) {
+      adoptPresenceEvent_(state, fetched);
+      state.pushed = {
+        present: fetched.present === true,
+        place: fetched.place,
+        action: fetched.action,
+        since: fetched.since,
+      };
+    }
+  }
+  if (!state.pushed || !state.pushed.since) return null;
+  const sinceMs = new Date(state.pushed.since).getTime();
+  if (isNaN(sinceMs)) return null;
+  return {
+    present: state.pushed.present === true,
+    place: state.pushed.place,
+    action: state.pushed.action,
+    since: state.pushed.since,
+    ageSec: Math.max(0, Math.round((nowMs - sinceMs) / 1000)),
+  };
+};
+
+// The presence_event push from presence-gas: it carries the
+// person's resulting latest state after a recorded write (an
+// append, a dedupe, or a flicker cancellation — the push always
+// mirrors what a read would return). Only the push token is
+// checked; the handler never fires anything itself, it only updates
+// the local state the every-minute check already acts on. Events
+// for other persons are acknowledged and ignored: only
+// PRESENCE_PERSON is tracked here.
+export const handlePresencePush_ = (body, now = new Date()) => {
+  const expected = optionalProperty_('PRESENCE_PUSH_TOKEN');
+  if (!expected || !body || body.push_token !== expected) {
+    return { ok: false, status: 401, error: 'push token invalid' };
+  }
+  if (body.person !== presencePerson_()) {
+    return { ok: true, ignored: true };
+  }
+  const place = typeof body.place === 'string' ? body.place.trim() : '';
+  const action = body.event_action;
+  const sinceMs = new Date(body.at).getTime();
+  if (!place || (action !== 'arrive' && action !== 'leave') || isNaN(sinceMs)) {
+    return { ok: false, error: 'invalid presence event' };
+  }
+  const since = new Date(sinceMs).toISOString();
+  const state = loadPresenceState_();
+  adoptPresenceEvent_(state, { place, action, since });
+  state.pushed = { present: action === 'arrive', place, action, since };
+  state.lastPushMs = Math.max(state.lastPushMs || 0, now.getTime());
+  savePresenceState_(state);
+  return { ok: true };
+};
+
 // One presence check. Returns a small status object for logging and
 // tests; fires at most one speech and one off run per event. Never
 // throws: any failure reads as "unknown" and changes nothing.
 export const processPresence_ = (now) => {
-  const presence = fetchPresence_();
-  if (!presence) return { ok: false, reason: 'unknown' };
-
   const state = loadPresenceState_();
-  // Track the latest distinct event (and the one before it) so the
-  // absence length stays known even while presence-gas has no
-  // events list.
-  const current = { action: presence.action, place: presence.place, since: presence.since };
-  if (!state.lastEvent || state.lastEvent.since !== current.since) {
-    state.prevEvent = state.lastEvent || null;
-    state.lastEvent = current;
+  const presence = presenceSnapshot_(now, state);
+  if (!presence) {
+    // Save anyway: the snapshot may have recorded a reconciliation
+    // attempt, and re-reading every minute while presence-gas is
+    // unreachable would defeat the fallback interval.
+    savePresenceState_(state);
+    return { ok: false, reason: 'unknown' };
   }
 
   const result = { ok: true, action: presence.action, place: presence.place, fired: [] };
@@ -1717,10 +1839,10 @@ export const processPresence_ = (now) => {
     presence.ageSec <= PRESENCE_ARRIVE_MAX_AGE_SEC_;
   const arrivalPlausible = arrivalWindow && state.notifiedArriveSince !== presence.since;
   if (arrivalPlausible) {
-    let absenceSec = absenceSecondsFromEvents_(
-      fetchPresenceEvents_(),
-      presence.since
-    );
+    let absenceSec = absenceSecondsFromEvents_(state.eventLog, presence.since);
+    if (absenceSec == null) {
+      absenceSec = absenceSecondsFromEvents_(fetchPresenceEvents_(), presence.since);
+    }
     if (absenceSec == null) {
       absenceSec = absenceSecondsFromState_(state, presence);
     }
