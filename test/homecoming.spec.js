@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HOMECOMING_MESSAGE_,
+  handlePresencePush_,
   homecomingAnnounceMs_,
   jstParts_,
   processPresence_,
@@ -20,6 +21,7 @@ const BASE_PROPS = {
   DEFAULT_SPEECH_PATH: "/speak/-h/192.0.2.1/-v/60/-s/",
   PRESENCE_GAS_URL: "https://presence.example/exec",
   PRESENCE_API_TOKEN: "dummy-presence-token",
+  PRESENCE_PUSH_TOKEN: "test-push-token",
   PRESENCE_SPEECH_PATH: "/google-home-speaker-wrapper/-h/192.0.2.99/-s/",
   CALENDAR_GAS_URL: "https://calendar.example/exec",
   CALENDAR_API_TOKEN: "dummy-calendar-token",
@@ -121,8 +123,23 @@ const arrivedHome = (since, ageSec = 60) => ({
   ageSec,
 });
 
+// Each step delivers the event the way presence-gas now does — a
+// push of the resulting latest state — and then runs the check.
+// presenceResponse is also set so the hourly reconciliation read,
+// when one happens to fall due mid-scenario, returns the same event
+// and changes nothing.
 const step = (now, presence) => {
   presenceResponse = presence;
+  handlePresencePush_(
+    {
+      push_token: "test-push-token",
+      person: presence.person,
+      place: presence.place,
+      event_action: presence.action,
+      at: presence.since,
+    },
+    new Date(new Date(presence.since).getTime() + 1000)
+  );
   return processPresence_(now);
 };
 

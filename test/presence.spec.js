@@ -4,6 +4,7 @@ import {
   absenceSecondsFromEvents_,
   absenceSecondsFromState_,
   decideTatamiAcMode_,
+  handlePresencePush_,
   parseOffCommands_,
   parseTemperatureFeed_,
   processPresence_,
@@ -26,6 +27,7 @@ const BASE_PROPS = {
   DEFAULT_SPEECH_PATH: "/speak/-h/192.0.2.1/-v/60/-s/",
   PRESENCE_GAS_URL: "https://presence.example/exec",
   PRESENCE_API_TOKEN: "test-presence-token",
+  PRESENCE_PUSH_TOKEN: "test-push-token",
   PRESENCE_SPEECH_PATH: "/google-home-speaker-wrapper/-h/192.0.2.99/-s/",
   PRESENCE_TATAMI_OFF_COMMANDS: JSON.stringify([
     "/dirigera/tatami/off",
@@ -118,6 +120,20 @@ const leavePresence = (ageSec, since = T_LEAVE) => ({
   since,
   ageSec,
 });
+
+// Delivers a presence object the way presence-gas now does: a push
+// of the resulting latest state, received just after the event.
+const pushPresence = (p) =>
+  handlePresencePush_(
+    {
+      push_token: "test-push-token",
+      person: p.person,
+      place: p.place,
+      event_action: p.action,
+      at: p.since,
+    },
+    new Date(new Date(p.since).getTime() + 1000)
+  );
 
 // The setting values mirror the sheet: heat starts at or below
 // hot_buttom (23.7), cooling starts at or above cool_up (27.5).
@@ -263,16 +279,17 @@ describe("processPresence_", () => {
       ],
     };
     expect(processPresence_(now).fired).toEqual([]);
-    presenceResponse = arrivePresence(60);
+    // A pushed arrival only a minute old is too fresh to act on.
+    pushPresence(arrivePresence(60, new Date(now.getTime() - 60 * 1000).toISOString()));
     expect(processPresence_(now).fired).toEqual([]);
     expect(fired).toEqual([]);
   });
 
-  it("falls back to the tracked leave when the events list is unavailable", () => {
+  it("derives the absence from the adopted event log when the events list is unavailable", () => {
     eventsResponse = { persons: {} }; // no events array: list not served
     presenceResponse = leavePresence(60);
-    processPresence_(now); // observes and tracks the leave
-    presenceResponse = arrivePresence(200);
+    processPresence_(new Date("2026-11-22T00:01:00.000Z")); // read adopts the leave
+    pushPresence(arrivePresence(200));
     const result = processPresence_(now);
     expect(result.absenceSec).toBe(2400);
     expect(result.fired).toEqual(["arrive-speech"]);
@@ -293,9 +310,13 @@ describe("processPresence_", () => {
   });
 
   it("does not run the off commands for a too-fresh or stale leave", () => {
-    presenceResponse = leavePresence(120);
+    pushPresence(leavePresence(120, new Date(now.getTime() - 120 * 1000).toISOString()));
     expect(processPresence_(now).fired).toEqual([]);
-    presenceResponse = leavePresence(60 * 60 * 5);
+    const staleSince = new Date(now.getTime() - 5 * 60 * 60 * 1000).toISOString();
+    pushPresence(leavePresence(60 * 60 * 5, staleSince));
+    // The stale push is old enough that the check first reconciles
+    // with a read; the read agrees on the same stale leave.
+    presenceResponse = leavePresence(60 * 60 * 5, staleSince);
     expect(processPresence_(now).fired).toEqual([]);
     expect(fired).toEqual([]);
   });
@@ -308,6 +329,96 @@ describe("processPresence_", () => {
     expect(result.skipped).toBe("off commands not configured");
     const state = JSON.parse(props.PRESENCE_STATE);
     expect(state.handledLeaveSince).toBeUndefined();
+  });
+});
+
+describe("handlePresencePush_", () => {
+  const now = new Date("2026-11-22T00:43:20.000Z");
+  const body = (overrides = {}) => ({
+    push_token: "test-push-token",
+    person: "freddiefujiwara",
+    place: "home",
+    event_action: "leave",
+    at: new Date(now.getTime() - 400 * 1000).toISOString(),
+    ...overrides,
+  });
+
+  it("rejects a wrong token, and any push while the token is unset", () => {
+    expect(handlePresencePush_(body({ push_token: "nope" }), now).ok).toBe(false);
+    expect(handlePresencePush_(body({ push_token: undefined }), now).ok).toBe(false);
+    delete props.PRESENCE_PUSH_TOKEN;
+    expect(handlePresencePush_(body(), now).ok).toBe(false);
+    expect(props.PRESENCE_STATE).toBeUndefined();
+  });
+
+  it("acknowledges and ignores events for other persons", () => {
+    expect(handlePresencePush_(body({ person: "someone-else" }), now)).toEqual({
+      ok: true,
+      ignored: true,
+    });
+    expect(props.PRESENCE_STATE).toBeUndefined();
+  });
+
+  it("rejects malformed events", () => {
+    expect(handlePresencePush_(body({ event_action: "enter" }), now).ok).toBe(false);
+    expect(handlePresencePush_(body({ place: "" }), now).ok).toBe(false);
+    expect(handlePresencePush_(body({ at: "not-a-date" }), now).ok).toBe(false);
+    expect(props.PRESENCE_STATE).toBeUndefined();
+  });
+
+  it("adopts the pushed state, and the check acts on it without a read", () => {
+    expect(handlePresencePush_(body(), now)).toEqual({ ok: true });
+    const state = JSON.parse(props.PRESENCE_STATE);
+    expect(state.lastEvent).toEqual({
+      action: "leave",
+      place: "home",
+      since: body().at,
+    });
+    expect(state.eventLog).toHaveLength(1);
+    // Even with presence-gas unreachable, the leave fires the off
+    // commands from the pushed state alone.
+    presenceStatus = 500;
+    const result = processPresence_(now);
+    expect(result.fired).toEqual(["tatami-off"]);
+    expect(fired).toHaveLength(3);
+  });
+});
+
+describe("processPresence_ fallback read", () => {
+  const now = new Date("2026-11-22T00:43:20.000Z");
+
+  it("reconciles with a read when the last sync is over an hour old", () => {
+    props.PRESENCE_STATE = JSON.stringify({
+      pushed: { present: true, place: "home", action: "arrive", since: T_ARRIVE },
+      lastEvent: { action: "arrive", place: "home", since: T_ARRIVE },
+      lastPushMs: now.getTime() - 2 * 60 * 60 * 1000,
+      notifiedArriveSince: T_ARRIVE,
+      acArriveSince: T_ARRIVE,
+    });
+    presenceResponse = leavePresence(400);
+    const result = processPresence_(now);
+    expect(result.action).toBe("leave");
+    expect(result.fired).toEqual(["tatami-off"]);
+  });
+
+  it("does not read again within the hour", () => {
+    props.PRESENCE_STATE = JSON.stringify({
+      lastPollMs: now.getTime() - 30 * 60 * 1000,
+    });
+    presenceStatus = 500; // a read would fail anyway; none must happen
+    expect(processPresence_(now)).toEqual({ ok: false, reason: "unknown" });
+    const state = JSON.parse(props.PRESENCE_STATE);
+    expect(state.lastPollMs).toBe(now.getTime() - 30 * 60 * 1000);
+  });
+
+  it("adopts a pre-push lastEvent as the snapshot (migration)", () => {
+    props.PRESENCE_STATE = JSON.stringify({
+      lastEvent: { action: "leave", place: "home", since: T_LEAVE },
+      lastPollMs: now.getTime(), // no read in this check
+    });
+    const result = processPresence_(now);
+    expect(result.action).toBe("leave");
+    expect(result.fired).toEqual(["tatami-off"]);
   });
 });
 
