@@ -994,6 +994,39 @@ describe("processRules_", () => {
     expect(fetched).toEqual(["http://home-api.example/a"]);
   });
 
+  it("prunes exception dates before today, keeping today and future ones", () => {
+    rulesValues.push([
+      "r1", "07:30", "0,1,2,3,4,5,6", "", "",
+      "20261030,20261101,20261102,20261109", "/a",
+    ]);
+    processRules_(monday); // 2026-11-02
+    expect(rulesValues[1][5]).toBe("20261102,20261109");
+    // Written back as plain text, like every exceptions write.
+    expect(rulesFormats).toContainEqual([2, 6, "@"]);
+    // Today is still an exception date, so the rule does not fire.
+    expect(fetched).toHaveLength(0);
+  });
+
+  it("clears the exceptions cell when every date has passed", () => {
+    rulesValues.push(["r1", "09:00", "0,1,2,3,4,5,6", "", "", "20261001,20261101", "/a"]);
+    processRules_(monday);
+    expect(rulesValues[1][5]).toBe("");
+  });
+
+  it("prunes past exception dates even on an inactive weekday", () => {
+    rulesValues.push(["r1", "07:30", "2,3,4,5,6", "", "", "20261101", "/a"]); // Mondays off
+    processRules_(monday);
+    expect(rulesValues[1][5]).toBe("");
+    expect(fetched).toHaveLength(0);
+  });
+
+  it("does not rewrite the exceptions cell when nothing has passed", () => {
+    rulesValues.push(["r1", "09:00", "0,1,2,3,4,5,6", "", "", "20261102,20261109", "/a"]);
+    processRules_(monday);
+    expect(rulesValues[1][5]).toBe("20261102,20261109");
+    expect(rulesFormats).toEqual([]);
+  });
+
   it("migrates a sheet laid out before the exceptions column existed", () => {
     rulesValues = [
       ["id", "time", "weekdays", "until", "last_fired", "commands"],
