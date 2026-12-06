@@ -1305,7 +1305,8 @@ export const updateRuleFromBody_ = (id, body) => {
 // not one of its exception dates, the clock is inside the fire
 // window, and it has not fired today yet (last_fired guards against
 // the two trigger runs inside the window). Rules past their until
-// date are deleted.
+// date are deleted, and exception dates that have passed are
+// pruned from the cell so it does not grow forever.
 export const processRules_ = (now) => {
   const spreadsheet = spreadsheet_();
   const sheet = spreadsheet.getSheetByName(rulesSheetName_());
@@ -1326,6 +1327,15 @@ export const processRules_ = (now) => {
     if (rule.until && todayKey > rule.until) {
       deleteRows.push(i + 1);
       return;
+    }
+    // Prune exception dates before today; today and future dates
+    // stay. Written back as plain text via setExceptionsCell_, and
+    // only when something was actually pruned, so the every-minute
+    // run does not rewrite the cell needlessly.
+    const keptExceptions = rule.exceptions.filter((key) => key >= todayKey);
+    if (keptExceptions.length !== rule.exceptions.length) {
+      setExceptionsCell_(sheet, i + 1, keptExceptions);
+      rule.exceptions = keptExceptions;
     }
     if (!rule.weekdays.includes(now.getDay())) return;
     if (rule.exceptions.includes(todayKey)) return;
