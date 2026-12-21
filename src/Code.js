@@ -138,12 +138,23 @@ const FIRE_WINDOW_MS = 60 * 1000;
 // Counts UrlFetchApp.fetch / fetchAll calls per Pacific Time day
 // (the Apps Script UrlFetch quota resets at midnight Pacific) in
 // Script Properties under urlfetch_count_YYYY-MM-DD, keeping the
-// most recent 14 days. Metering never breaks the caller: every
-// failure is swallowed, and metering itself uses no UrlFetch.
+// most recent 14 days. Counts are batched in memory and flushed
+// to Script Properties only occasionally (see flushUrlFetchCount_),
+// so metering does not add a property write to every fetch.
+// Metering never breaks the caller: every failure is swallowed,
+// and metering itself uses no UrlFetch.
 // Read the counts back with action=urlfetch_stats.
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 const URLFETCH_COUNT_KEEP_DAYS_ = 14;
+const URLFETCH_FLUSH_THRESHOLD_ = 50;
+const URLFETCH_FLUSH_INTERVAL_MS_ = 10000;
 let urlFetchCleanupDate_ = '';
+// Counts accumulate in memory first; Script Properties are written
+// only on flush (see flushUrlFetchCount_), so a burst of fetches in
+// one execution costs one get+set per day instead of one per fetch.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSince_ = 0;
 
 function urlFetchPacificDate_(now) {
   const date = now || new Date();
@@ -160,15 +171,30 @@ function urlFetchPacificDate_(now) {
   return date.toISOString().slice(0, 10);
 }
 
-function recordUrlFetch_(count) {
+// Writes the in-memory pending counts to Script Properties: one
+// get+set per pending day (normally a single day), plus the 14-day
+// cleanup at most once per execution. Called when the pending total
+// reaches URLFETCH_FLUSH_THRESHOLD_, when a fetch arrives at least
+// URLFETCH_FLUSH_INTERVAL_MS_ after the first pending count, before
+// urlFetchStats_ reads, and at the exit of the main entry points.
+// A failed flush drops the pending counts rather than retrying:
+// metering is an approximation against the quota, never worth
+// breaking or slowing the caller for.
+function flushUrlFetchCount_() {
   try {
-    const n = Number(count);
-    if (!Number.isFinite(n) || n <= 0) return;
+    if (!urlFetchPendingTotal_) return;
+    const pending = urlFetchPending_;
+    urlFetchPending_ = {};
+    urlFetchPendingTotal_ = 0;
+    urlFetchPendingSince_ = 0;
     const props = PropertiesService.getScriptProperties();
-    const today = urlFetchPacificDate_();
-    const key = URLFETCH_COUNT_PREFIX_ + today;
-    const current = parseInt(props.getProperty(key), 10);
-    props.setProperty(key, String((Number.isFinite(current) ? current : 0) + n));
+    const dates = Object.keys(pending).sort();
+    dates.forEach((date) => {
+      const key = URLFETCH_COUNT_PREFIX_ + date;
+      const current = parseInt(props.getProperty(key), 10);
+      props.setProperty(key, String((Number.isFinite(current) ? current : 0) + pending[date]));
+    });
+    const today = dates[dates.length - 1];
     if (urlFetchCleanupDate_ !== today) {
       urlFetchCleanupDate_ = today;
       const cutoff = new Date(today + 'T00:00:00Z');
@@ -184,6 +210,25 @@ function recordUrlFetch_(count) {
   } catch (err) { /* metering must never break the caller */ }
 }
 
+function recordUrlFetch_(count) {
+  try {
+    const n = Number(count);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const now = Date.now();
+    if (urlFetchPendingTotal_ > 0 && urlFetchPendingSince_
+        && now - urlFetchPendingSince_ >= URLFETCH_FLUSH_INTERVAL_MS_) {
+      flushUrlFetchCount_();
+    }
+    const today = urlFetchPacificDate_();
+    if (!urlFetchPendingTotal_) urlFetchPendingSince_ = now;
+    urlFetchPending_[today] = (urlFetchPending_[today] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_THRESHOLD_) {
+      flushUrlFetchCount_();
+    }
+  } catch (err) { /* metering must never break the caller */ }
+}
+
 function meteredFetch_(url, params) {
   recordUrlFetch_(1);
   return params === undefined ? UrlFetchApp.fetch(url) : UrlFetchApp.fetch(url, params);
@@ -195,6 +240,7 @@ function meteredFetchAll_(requests) {
 }
 
 function urlFetchStats_() {
+  flushUrlFetchCount_();
   const counts = {};
   try {
     const props = PropertiesService.getScriptProperties();
@@ -371,7 +417,10 @@ const respond_ = (e, payload) => {
 // all. Registration is only available through the authenticated
 // doPost API below. doGet stays as a stub so old callers get a clear
 // error instead of a silent success.
-export const doGet = (e) =>
+export const doGet = (e) => {
+  try { return doGet_(e); } finally { flushUrlFetchCount_(); }
+};
+const doGet_ = (e) =>
   respond_(e, {
     ok: false,
     error: 'doGet registration is disabled; use the authenticated API',
@@ -699,6 +748,9 @@ const authError_ = (err) => {
 };
 
 export const doPost = (e) => {
+  try { return doPost_(e); } finally { flushUrlFetchCount_(); }
+};
+const doPost_ = (e) => {
   let body;
   try {
     body = JSON.parse((e && e.postData && e.postData.contents) || '');
@@ -782,6 +834,12 @@ export const doPost = (e) => {
         : payload;
 
   if (body.action === 'urlfetch_stats') {
+    // Owner authentication only: a share session (access link) or
+    // the sync token must not read the consumption counts. The sync
+    // token is already refused above by SYNC_ACTIONS_.
+    if (shareSession) {
+      return jsonOut_({ ok: false, status: 403, error: 'owner authentication required' });
+    }
     return jsonOut_(out(urlFetchStats_()));
   }
 
@@ -2252,11 +2310,17 @@ export const processHomecoming_ = (now, presence, state) => {
 // example every 5 minutes). myFunction also runs the same check
 // every minute; the handled markers keep either path from firing
 // an event twice.
-export const checkPresence = () => processPresence_(new Date());
+export const checkPresence = () => {
+  try { return checkPresence_(); } finally { flushUrlFetchCount_(); }
+};
+const checkPresence_ = () => processPresence_(new Date());
 
 // Runs every minute from the time-driven trigger. The function name is
 // kept from the old version so the existing trigger keeps working.
 export const myFunction = () => {
+  try { return myFunction_(); } finally { flushUrlFetchCount_(); }
+};
+const myFunction_ = () => {
   const sheet = getAlarmSheet_();
   const values = sheet.getDataRange().getValues();
   const now = new Date();
@@ -2300,4 +2364,4 @@ export const myFunction = () => {
   }
 };
 
-export { meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_ };
+export { meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_ };
