@@ -57,6 +57,13 @@ Example:
      it as `sync_token` in the JSON body. It cannot touch one-shot
      alarms or share sessions and does not expire; set the same value
      in the client script's properties.
+   - `URLFETCH_STATS_TOKEN` (optional): a dedicated stats-only
+     token for reading the UrlFetch consumption counts via
+     `GET ?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>`
+     (or the same action/token in the doPost JSON body), without
+     a live owner session. It opens nothing else and fails
+     closed while unset; owner authentication over doPost keeps
+     working.
    - Presence integration (optional, pushed from presence-gas): set
      `PRESENCE_PUSH_TOKEN` (the shared secret presence-gas sends as
      `push_token` to the `presence_event` action after every

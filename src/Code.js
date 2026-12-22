@@ -149,7 +149,8 @@ const FIRE_WINDOW_MS = 60 * 1000;
 // execution (20,000 single-fetch executions would otherwise add
 // roughly 40,000 property operations for metering alone), and a
 // flush that cannot take the script lock drops its counts too.
-// Read the counts back with action=urlfetch_stats.
+// Read the counts back with action=urlfetch_stats (owner
+// authentication, or the dedicated URLFETCH_STATS_TOKEN below).
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 const URLFETCH_COUNT_KEEP_DAYS_ = 14;
 const URLFETCH_FLUSH_THRESHOLD_ = 50;
@@ -489,15 +490,24 @@ const respond_ = (e, payload) => {
 // control, speaker text, arbitrary URL fetches) with no credential at
 // all. Registration is only available through the authenticated
 // doPost API below. doGet stays as a stub so old callers get a clear
-// error instead of a silent success.
+// error instead of a silent success. The one exception is the
+// read-only UrlFetch counts: action=urlfetch_stats with the
+// dedicated URLFETCH_STATS_TOKEN (see validateUrlFetchStatsToken_)
+// answers here, like the other GAS projects, so a collector needs
+// no live owner session. The token opens nothing else.
 export const doGet = (e) => {
   try { return doGet_(e); } finally { flushUrlFetchCountOnExit_(); }
 };
-const doGet_ = (e) =>
-  respond_(e, {
+const doGet_ = (e) => {
+  const params = (e && e.parameter) || {};
+  if (params.action === 'urlfetch_stats' && validateUrlFetchStatsToken_(params.token)) {
+    return jsonOut_(urlFetchStats_());
+  }
+  return respond_(e, {
     ok: false,
     error: 'doGet registration is disabled; use the authenticated API',
   });
+};
 
 // Write one alarm row, overwriting the row for the same minute when
 // one already exists.
@@ -784,6 +794,23 @@ export const validateSyncToken_ = (token) => {
   return !!expected && token === expected;
 };
 
+// --- UrlFetch stats token ---
+// A dedicated stats-only token (URLFETCH_STATS_TOKEN script
+// property, same pattern as statusboard-gas): a collector holding
+// only that token can read action=urlfetch_stats (doGet
+// ?action=urlfetch_stats&token=... or the doPost body) without a
+// live owner session / ID token. It opens nothing else, no other
+// token (share / sync) substitutes for it, and it fails closed
+// while the property is unset. Owner authentication over doPost
+// keeps working as before.
+export const validateUrlFetchStatsToken_ = (token) => {
+  if (typeof token !== 'string' || !token) {
+    return false;
+  }
+  const expected = optionalProperty_('URLFETCH_STATS_TOKEN');
+  return !!expected && token === expected;
+};
+
 // Commands for a doPost "set" body: an explicit commands array wins;
 // otherwise fall back to one speech command (text may be empty).
 export const collectBodyCommands_ = (body, target) => {
@@ -833,6 +860,12 @@ const doPost_ = (e) => {
   if (body === null) {
     // A JSON "null" body parses fine but has no fields to read.
     body = {};
+  }
+
+  // The dedicated stats token reads the UrlFetch counts and
+  // nothing else; every other caller goes through the auth below.
+  if (body.action === 'urlfetch_stats' && validateUrlFetchStatsToken_(body.token)) {
+    return jsonOut_(urlFetchStats_());
   }
 
   // Exchanging a Google ID token for a 30-day owner session is how a
