@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
-import { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, doPost } from '../src/Code.js';
+import { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, doPost, doGet } from '../src/Code.js';
 // UrlFetch consumption meter: daily counts in Script Properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back with
 // action=urlfetch_stats. Fixtures are dummy data only.
@@ -256,5 +256,46 @@ describe('UrlFetch consumption meter', () => {
     expect(JSON.parse(shareDenied.text)).toEqual({
       ok: false, status: 403, error: 'owner authentication required',
     });
+  });
+
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', () => {
+    props['urlfetch_count_2026-01-01'] = '7';
+    props.URLFETCH_STATS_TOKEN = 'dummy-stats-token';
+    const got = doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(got.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    const posted = doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: 'dummy-stats-token' }),
+      },
+    });
+    expect(JSON.parse(posted.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    // A wrong token falls back to the ordinary gates and is refused.
+    const wrongGet = doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong-stats-token' },
+    });
+    expect(JSON.parse(wrongGet.text).ok).toBe(false);
+    const wrongPost = doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: 'wrong-stats-token' }),
+      },
+    });
+    expect(JSON.parse(wrongPost.text).ok).toBe(false);
+    // The stats token opens nothing else, over doGet or doPost.
+    const otherGet = doGet({ parameter: { action: 'list', token: 'dummy-stats-token' } });
+    expect(JSON.parse(otherGet.text).ok).toBe(false);
+    const otherPost = doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'list', token: 'dummy-stats-token' }),
+      },
+    });
+    expect(JSON.parse(otherPost.text).ok).toBe(false);
+    // While the property is unset the token path fails closed.
+    delete props.URLFETCH_STATS_TOKEN;
+    const unset = doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(unset.text).ok).toBe(false);
   });
 });
