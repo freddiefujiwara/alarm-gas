@@ -22,6 +22,9 @@ import {
   spreadsheet_,
   toUrl_,
 } from "../src/Code.js";
+import {
+  TEST_JWKS_JSON, mintIdToken, sha256Digest, sha256Hex,
+} from "./jwtTestHelper.js";
 
 // ---- Mocks for Google Apps Script globals ----
 let sheetValues;
@@ -126,18 +129,14 @@ const mockSpreadsheet = {
 
 global.Utilities = {
   DigestAlgorithm: { SHA_256: "SHA_256" },
-  computeDigest: vi.fn((algo, str) =>
-    Array.from({ length: 32 }, (_, i) => String(str).charCodeAt(i % String(str).length) % 128)
-  ),
+  Charset: { UTF_8: "UTF_8" },
+  computeDigest: vi.fn(sha256Digest),
   getUuid: vi.fn(
     () => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, "0")}`
   ),
 };
 
-const shareHashOf = (token) =>
-  Array.from({ length: 32 }, (_, i) => token.charCodeAt(i % token.length) % 128)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+const shareHashOf = (token) => sha256Hex(token);
 global.ContentService = {
   createTextOutput: vi.fn(() => ({
     setMimeType: vi.fn((m) => {
@@ -152,34 +151,21 @@ global.ContentService = {
 global.LockService = {
   getScriptLock: vi.fn(() => ({ waitLock: vi.fn(), releaseLock: vi.fn() })),
 };
-let tokenInfo;
 global.UrlFetchApp = {
   fetch: vi.fn((url, options) => {
-    if (String(url).startsWith("https://oauth2.googleapis.com/tokeninfo")) {
-      return {
-        getResponseCode: () => tokenInfo.code,
-        getContentText: () => JSON.stringify(tokenInfo.payload),
-      };
-    }
     fetched.push(url);
     fetchedOptions.push(options);
     return { getResponseCode: () => 200, getContentText: () => "OK" };
   }),
 };
 global.Logger = { log: vi.fn() };
+let scriptProps;
 global.PropertiesService = {
   getScriptProperties: vi.fn(() => ({
-    getProperty: vi.fn(
-      (name) =>
-        ({
-          API_BASE_URL: "http://home-api.example",
-          DEFAULT_SPEECH_PATH: "/speak/-h/192.0.2.1/-v/60/-s/",
-          AVAILABLE_GMAILS: "owner@example.com",
-          GOOGLE_OAUTH_CLIENT_ID: "dummy-client-id",
-          HOME_API_TOKEN: "dummy-home-api-token",
-          SYNC_TOKEN: "test-sync-token",
-        })[name] || null
-    ),
+    getProperty: vi.fn((name) => scriptProps[name] ?? null),
+    setProperty: vi.fn((name, value) => { scriptProps[name] = String(value); }),
+    getProperties: vi.fn(() => ({ ...scriptProps })),
+    deleteProperty: vi.fn((name) => { delete scriptProps[name]; }),
   })),
 };
 
@@ -206,15 +192,15 @@ beforeEach(() => {
   rulesSheetExists = true;
   rulesValues = [["id", "time", "weekdays", "until", "last_fired", "exceptions", "commands"]];
   rulesFormats = [];
-  tokenInfo = {
-    code: 200,
-    payload: {
-      iss: "https://accounts.google.com",
-      aud: "dummy-client-id",
-      exp: String(Math.floor(Date.now() / 1000) + 3600),
-      email_verified: "true",
-      email: "owner@example.com",
-    },
+  scriptProps = {
+    API_BASE_URL: "http://home-api.example",
+    DEFAULT_SPEECH_PATH: "/speak/-h/192.0.2.1/-v/60/-s/",
+    AVAILABLE_GMAILS: "owner@example.com",
+    GOOGLE_OAUTH_CLIENT_ID: "dummy-client-id",
+    GOOGLE_JWKS_JSON: TEST_JWKS_JSON,
+    GOOGLE_JWKS_JSON: TEST_JWKS_JSON,
+    HOME_API_TOKEN: "dummy-home-api-token",
+    SYNC_TOKEN: "test-sync-token",
   };
   vi.clearAllMocks();
 });
@@ -370,7 +356,7 @@ describe("myFunction", () => {
 
 describe("doPost", () => {
   const post = (body) => doPost({ postData: { contents: JSON.stringify(body) } });
-  const auth = { idToken: "dummy-token" };
+  const auth = { idToken: mintIdToken() };
 
   it("rejects a request without a valid token", () => {
     post({ action: "list" });
@@ -379,15 +365,14 @@ describe("doPost", () => {
   });
 
   it("rejects an email that is not allowed", () => {
-    tokenInfo.payload.email = "someone-else@example.com";
-    post({ ...auth, action: "list" });
+    post({ idToken: mintIdToken({ email: "someone-else@example.com" }), action: "list" });
     expect(resultJson().ok).toBe(false);
     expect(resultJson().status).toBe(403);
   });
 
   it("rejects an expired token", () => {
-    tokenInfo.payload.exp = String(Math.floor(Date.now() / 1000) - 60);
-    post({ ...auth, action: "list" });
+    const exp = Math.floor(Date.now() / 1000) - 3600;
+    post({ idToken: mintIdToken({ exp }), action: "list" });
     expect(resultJson().ok).toBe(false);
   });
 
@@ -398,6 +383,8 @@ describe("doPost", () => {
       ["", ""],
     ];
     post({ ...auth, action: "list" });
+    // Local JWT verification spent no UrlFetch (no tokeninfo call).
+    expect(fetched).toEqual([]);
     expect(resultJson()).toEqual({
       ok: true,
       alarms: [
@@ -456,7 +443,7 @@ describe("doPost", () => {
 
 describe("doPost share sessions", () => {
   const post = (body) => doPost({ postData: { contents: JSON.stringify(body) } });
-  const auth = { idToken: "dummy-token" };
+  const auth = { idToken: mintIdToken() };
   const issueToken = () => {
     post({ ...auth, action: "issue_share" });
     return resultJson().share_token;
@@ -604,7 +591,7 @@ describe("doPost share sessions", () => {
 
 describe("doPost owner sessions", () => {
   const post = (body) => doPost({ postData: { contents: JSON.stringify(body) } });
-  const auth = { idToken: "dummy-token" };
+  const auth = { idToken: mintIdToken() };
   const exchange = () => {
     post({ ...auth, action: "exchange_session" });
     return resultJson();
@@ -635,7 +622,6 @@ describe("doPost owner sessions", () => {
   });
 
   it("rejects the exchange when the ID token is invalid", () => {
-    tokenInfo = { code: 400, payload: {} };
     post({ idToken: "bad", action: "exchange_session" });
     expect(resultJson().ok).toBe(false);
   });
@@ -729,7 +715,7 @@ describe("exception date parsing", () => {
 
 describe("doPost rules", () => {
   const post = (body) => doPost({ postData: { contents: JSON.stringify(body) } });
-  const auth = { idToken: "dummy-token" };
+  const auth = { idToken: mintIdToken() };
 
   it("adds, lists, and deletes a rule", () => {
     post({ ...auth, action: "set_rule", time: "07:30", weekdays: [1, 2, 3, 4, 5], commands: ["/a"] });
