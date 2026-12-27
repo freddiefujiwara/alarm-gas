@@ -140,7 +140,7 @@ limit, the legacy text fallback, JSONP), and the trigger logic
 ## Admin API for the alarm frontend
 
 `doPost` accepts a JSON body with a Google ID token (`idToken`).
-The token is verified and its email must be listed in the
+The ID token is verified locally as an RS256 JWT against Google's published signing keys: the `GOOGLE_JWKS_JSON` script property first, then an embedded public-key snapshot. UrlFetch is spent only when a token arrives with an unknown `kid` (key rotation), to fetch `https://www.googleapis.com/oauth2/v3/certs` once and cache it in `GOOGLE_JWKS_JSON`; if that fetch fails, verification fails closed. There is no tokeninfo call, so sign-in keeps working while the UrlFetch quota is exhausted. Its email must be listed in the
 `AVAILABLE_GMAILS` script property (`GOOGLE_OAUTH_CLIENT_ID` is the
 expected audience). Actions: `list`, `set`, `delete`. The anonymous
 `doGet` above stays as it is for the existing home page.

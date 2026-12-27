@@ -8,6 +8,7 @@ import {
   parseWeekdays_,
   rowToRule_,
 } from "../src/Code.js";
+import { TEST_JWKS_JSON, mintIdToken, sha256Digest } from "./jwtTestHelper.js";
 
 // Abnormal-case tests: the "input from outside" for alarm-gas is
 // (a) the JSON request bodies the alarm frontend and the time-table
@@ -96,27 +97,13 @@ global.LockService = {
 let uuidCounter = 0;
 global.Utilities = {
   DigestAlgorithm: { SHA_256: "SHA_256" },
-  computeDigest: vi.fn((algo, str) =>
-    Array.from({ length: 32 }, (_, i) => String(str).charCodeAt(i % String(str).length) % 128)
-  ),
+  Charset: { UTF_8: "UTF_8" },
+  computeDigest: vi.fn(sha256Digest),
   getUuid: vi.fn(() => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, "0")}`),
 };
 global.Logger = { log: vi.fn() };
 global.UrlFetchApp = {
   fetch: vi.fn((url) => {
-    if (String(url).startsWith("https://oauth2.googleapis.com/tokeninfo")) {
-      return {
-        getResponseCode: () => 200,
-        getContentText: () =>
-          JSON.stringify({
-            iss: "https://accounts.google.com",
-            aud: "dummy-client-id",
-            exp: String(Math.floor(Date.now() / 1000) + 3600),
-            email_verified: "true",
-            email: "owner@example.com",
-          }),
-      };
-    }
     return { getResponseCode: () => 200, getContentText: () => "OK" };
   }),
 };
@@ -129,6 +116,7 @@ global.PropertiesService = {
           DEFAULT_SPEECH_PATH: "/speak/-h/192.0.2.1/-v/60/-s/",
           AVAILABLE_GMAILS: "owner@example.com",
           GOOGLE_OAUTH_CLIENT_ID: "dummy-client-id",
+          GOOGLE_JWKS_JSON: TEST_JWKS_JSON,
           HOME_API_TOKEN: "dummy-home-api-token",
           SYNC_TOKEN: "test-sync-token",
         })[name] || null
@@ -159,7 +147,7 @@ const post = (body) => doPost({ postData: { contents: JSON.stringify(body) } });
 const postRaw = (contents) => doPost({ postData: { contents } });
 const resultJson = () => JSON.parse(outputContent);
 const sync = { sync_token: "test-sync-token" };
-const auth = { idToken: "dummy-token" };
+const auth = { idToken: mintIdToken() };
 
 describe("parseWeekdays_ with deformed entries", () => {
   it("does not invent a weekday from booleans, null, or empty arrays", () => {
